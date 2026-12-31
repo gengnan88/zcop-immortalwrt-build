@@ -133,17 +133,22 @@ jobs:
         working-directory: source
         run: make -j"$(nproc)" download
 
-      - name: Seed mac80211 nl80211 header before parallel build
+      - name: Build mac80211 first to install patched nl80211 header
         working-directory: source
         run: |
           set -euo pipefail
-          BACKPORTS=$(ls -1 dl/backports-*.tar.zst | head -n 1)
-          DEST=staging_dir/target-aarch64_cortex-a53_musl/usr/include/mac80211/uapi/linux
-          mkdir -p "$DEST"
-          tar --zstd -xOf "$BACKPORTS" --wildcards '*/include/uapi/linux/nl80211.h' > "$DEST/nl80211.h"
-          test -s "$DEST/nl80211.h"
-          echo "seeded $DEST/nl80211.h from $(basename "$BACKPORTS")"
-          sha256sum "$DEST/nl80211.h"
+          # hostapd 2026-12-03 needs the nl80211 UAPI additions carried by the
+          # mac80211 subsys patches. Build/install mac80211 before hostapd so
+          # staging_dir gets the patched header instead of the raw backports one.
+          make -j"$(nproc)" tools/compile
+          make -j"$(nproc)" toolchain/compile
+          make -j"$(nproc)" target/linux/compile
+          make -j"$(nproc)" package/kernel/mac80211/compile V=s
+          HDR=staging_dir/target-aarch64_cortex-a53_musl/usr/include/mac80211/uapi/linux/nl80211.h
+          test -s "$HDR"
+          grep -q 'NL80211_ATTR_BROADCAST_TWT_PARAMS' "$HDR"
+          echo "patched nl80211.h ready:"
+          sha256sum "$HDR"
 
       - name: Build firmware
         working-directory: source
