@@ -1,0 +1,262 @@
+name: Build RA81 (zcop + Argon + DumbAP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      extra_config:
+        description: '额外 CONFIG_* 行（可选）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ra81-zcop-dumbap
+  cancel-in-progress: false
+
+env:
+  ZCOP_REPO: https://github.com/zcop/immortalwrt.git
+  ZCOP_COMMIT: 9023037fc4c7cd5891ca80f357c599ddf9fea0e4
+  PROFILE: redmi_ax3000
+
+jobs:
+  build:
+    name: Build RA81 zcop Argon DumbAP
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      FORCE_UNSAFE_CONFIGURE: 1
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3-distutils rsync unzip zlib1g-dev file wget jq zstd
+
+      - name: Fetch zcop/immortalwrt
+        run: |
+          set -euo pipefail
+          mkdir source
+          cd source
+          git init -q
+          git remote add origin "$ZCOP_REPO"
+          git fetch --depth 1 origin "$ZCOP_COMMIT"
+          git checkout -q FETCH_HEAD
+          git --no-pager log -1 --format='source %h %ci %s'
+
+      - name: Update and install feeds
+        working-directory: source
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Break mac80211/hostapd-common circular dependency
+        working-directory: source
+        run: |
+          set -euo pipefail
+          # zcop's mac80211 Makefile adds a runtime +hostapd-common dependency,
+          # while hostapd already has PKG_BUILD_DEPENDS:=mac80211. This creates a
+          # package build cycle, so hostapd gets compiled before mac80211 has
+          # installed its patched nl80211.h. wpad-openssl already pulls in
+          # hostapd-common explicitly, so drop this redundant edge for the build.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('package/kernel/mac80211/Makefile')
+          s = p.read_text()
+          old = '+kmod-crypto-gcm +hostapd-common \\\n'
+          new = '+kmod-crypto-gcm \\\n'
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+          assert '+hostapd-common' not in p.read_text(), 'hostapd-common dependency still present'
+          PY
+          grep -n '^  DEPENDS+=' package/kernel/mac80211/Makefile | head -3
+
+      - name: Patch target defaults for dumb AP
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1) Use the basic package set so router-only defaults are not pulled in:
+          #    dnsmasq, firewall4/nftables, odhcp6c, odhcpd-ipv6only, ppp, ppp-mod-pppoe, ustp.
+          mk = Path('target/linux/qualcommax/Makefile')
+          s = mk.read_text()
+          marker = 'include $(INCLUDE_DIR)/target.mk'
+          assert marker in s, 'qualcommax include marker missing'
+          if 'DEVICE_TYPE:=basic' not in s:
+              s = s.replace(marker, 'DEVICE_TYPE:=basic\n' + marker, 1)
+              mk.write_text(s)
+
+          # 2) The RA81 device profile still explicitly adds dnsmasq and luci-light.
+          #    Drop both so no firewall/apps come in via luci-light and no DHCP/DNS daemon via dnsmasq.
+          img = Path('target/linux/qualcommax/image/ipq50xx.mk')
+          s = img.read_text()
+          start = s.index('define Device/redmi_ax3000\n')
+          end = s.index('endef', start)
+          block = s[start:end]
+          new_block = block.replace('-dnsmasq-full dnsmasq \\', '-dnsmasq-full -dnsmasq \\')
+          new_block = new_block.replace('\t\tluci-light \\\n', '')
+          assert new_block != block, 'RA81 profile block unchanged'
+          assert 'luci-light' not in new_block, 'luci-light still present'
+          assert '-dnsmasq-full -dnsmasq' in new_block, 'dnsmasq removal failed'
+          img.write_text(s[:start] + new_block + s[end:])
+          PY
+          grep -n 'DEVICE_TYPE:=basic' target/linux/qualcommax/Makefile
+          sed -n '/define Device\/redmi_ax3000$/,/endef/p' target/linux/qualcommax/image/ipq50xx.mk
+
+      - name: Configure
+        working-directory: source
+        env:
+          EXTRA_CONFIG: ${{ inputs.extra_config }}
+        run: |
+          set -euo pipefail
+          cat <<'CONFIG_EOF' | sed -E 's/^ +//' > .config
+          CONFIG_TARGET_qualcommax=y
+          CONFIG_TARGET_qualcommax_ipq50xx=y
+          CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_redmi_ax3000=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
+
+          # RA81 256MB RAM WiFi memory profile from zcop dsa config.
+          CONFIG_ATH11K_MEM_PROFILE_256M=y
+          CONFIG_ATH11K_SMALLBUFFERS=y
+
+          # Standard DSA switch (not the experimental QinQ/NSS variants).
+          CONFIG_PACKAGE_kmod-dsa-qca8k=y
+          # CONFIG_DSA_QCA8K_EXPERIMENTAL_QINQ is not set
+          # CONFIG_PACKAGE_kmod-qca-nss-dp is not set
+          # CONFIG_PACKAGE_kmod-qca-nss-drv is not set
+          # CONFIG_PACKAGE_kmod-qca-nss-ecm is not set
+          # CONFIG_PACKAGE_nss-firmware is not set
+
+          # LuCI + Chinese + Argon theme only, via component packages.
+          # Do NOT select the luci/luci-light metas: they pull firewall4/proto-ppp/proto-ipv6.
+          CONFIG_PACKAGE_luci-base=y
+          CONFIG_PACKAGE_luci-mod-admin-full=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_uhttpd=y
+          CONFIG_PACKAGE_uhttpd-mod-ubus=y
+          CONFIG_PACKAGE_rpcd-mod-rrdns=y
+          CONFIG_PACKAGE_wpad-openssl=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_EOF
+          printf '%s\n' "$EXTRA_CONFIG" >> .config
+          make defconfig
+
+          grep -q '^CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_redmi_ax3000=y$' .config \
+            || { echo '::error::RA81 profile missing after defconfig' >&2; exit 1; }
+          for sym in CONFIG_LUCI_LANG_zh_Hans \
+                     CONFIG_PACKAGE_luci-base \
+                     CONFIG_PACKAGE_luci-mod-admin-full \
+                     CONFIG_PACKAGE_luci-i18n-base-zh-cn \
+                     CONFIG_PACKAGE_luci-theme-argon \
+                     CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn \
+                     CONFIG_PACKAGE_uhttpd \
+                     CONFIG_PACKAGE_uhttpd-mod-ubus \
+                     CONFIG_PACKAGE_wpad-openssl \
+                     CONFIG_PACKAGE_kmod-dsa-qca8k; do
+            grep -q "^${sym}=y$" .config || {
+              echo "::error::$sym was dropped by defconfig" >&2
+              exit 1
+            }
+          done
+          # Router/daemon packages intentionally excluded for dumb AP.
+          for bad in CONFIG_PACKAGE_dnsmasq CONFIG_PACKAGE_dnsmasq-full \
+                     CONFIG_PACKAGE_firewall4 CONFIG_PACKAGE_nftables-json \
+                     CONFIG_PACKAGE_kmod-nft-core CONFIG_PACKAGE_kmod-nft-offload \
+                     CONFIG_PACKAGE_odhcp6c CONFIG_PACKAGE_odhcpd-ipv6only \
+                     CONFIG_PACKAGE_ppp CONFIG_PACKAGE_ppp-mod-pppoe \
+                     CONFIG_PACKAGE_luci-app-firewall CONFIG_PACKAGE_luci-proto-ppp \
+                     CONFIG_PACKAGE_luci-proto-ipv6 CONFIG_PACKAGE_luci-compat \
+                     CONFIG_PACKAGE_luci-light CONFIG_PACKAGE_luci \
+                     CONFIG_PACKAGE_iperf3 \
+                     CONFIG_PACKAGE_kmod-oaf CONFIG_PACKAGE_appfilter \
+                     CONFIG_PACKAGE_prplmesh CONFIG_PACKAGE_luci-app-prplmesh \
+                     CONFIG_PACKAGE_frpc CONFIG_PACKAGE_frps \
+                     CONFIG_PACKAGE_ddns-scripts CONFIG_PACKAGE_lucky; do
+            if grep -q "^${bad}=y$" .config; then
+              echo "::error::$bad must not be enabled" >&2
+              exit 1
+            fi
+          done
+
+          echo '=== selected config ==='
+          grep -E '^CONFIG_TARGET_qualcommax|^CONFIG_PACKAGE_(luci-base|luci-mod-admin-full|luci-theme-argon|luci-i18n-base-zh-cn|luci-i18n-argon-config-zh-cn|uhttpd|uhttpd-mod-ubus|wpad-openssl|kmod-dsa-qca8k|ethtool)=y$' .config
+          cp .config ../config-ra81-zcop-dumbap.txt
+
+      - name: Download
+        working-directory: source
+        run: make -j"$(nproc)" download
+
+      - name: Build mac80211 first to install patched nl80211 header
+        working-directory: source
+        run: |
+          set -euo pipefail
+          # hostapd 2026-12-03 needs the nl80211 UAPI additions carried by the
+          # mac80211 subsys patches. Build/install mac80211 before hostapd so
+          # staging_dir gets the patched header instead of the raw backports one.
+          make -j"$(nproc)" tools/compile
+          make -j"$(nproc)" toolchain/compile
+          make -j"$(nproc)" target/linux/compile
+          make -j"$(nproc)" package/kernel/mac80211/compile V=s
+          HDR=staging_dir/target-aarch64_cortex-a53_musl/usr/include/mac80211/uapi/linux/nl80211.h
+          test -s "$HDR"
+          grep -q 'NL80211_ATTR_BROADCAST_TWT_PARAMS' "$HDR"
+          echo "patched nl80211.h ready:"
+          sha256sum "$HDR"
+
+      - name: Build firmware
+        working-directory: source
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" V=sc 2>&1 | tee ../build-ra81-zcop-dumbap.log
+
+      - name: Collect images
+        if: success()
+        run: |
+          set -euo pipefail
+          BIN=source/bin/targets/qualcommax/ipq50xx
+          test -d "$BIN"
+          mkdir -p artifacts
+          cp "$BIN"/*redmi_ax3000* artifacts/
+          cp "$BIN"/sha256sums artifacts/ 2>/dev/null || true
+          cp config-ra81-zcop-dumbap.txt artifacts/config.txt
+          cp build-ra81-zcop-dumbap.log artifacts/ 2>/dev/null || true
+          (cd artifacts && sha256sum * > SHA256SUMS.txt)
+          ls -lh artifacts
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-ra81-zcop-dumbap
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-logs-ra81-zcop-dumbap
+          path: |
+            build-ra81-zcop-dumbap.log
+            source/logs
+          if-no-files-found: ignore
+          retention-days: 14
