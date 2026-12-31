@@ -62,6 +62,27 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Break mac80211/hostapd-common circular dependency
+        working-directory: source
+        run: |
+          set -euo pipefail
+          # zcop's mac80211 Makefile adds a runtime +hostapd-common dependency,
+          # while hostapd already has PKG_BUILD_DEPENDS:=mac80211. This creates a
+          # package build cycle, so hostapd gets compiled before mac80211 has
+          # installed its patched nl80211.h. wpad-openssl already pulls in
+          # hostapd-common explicitly, so drop this redundant edge for the build.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('package/kernel/mac80211/Makefile')
+          s = p.read_text()
+          old = '+kmod-crypto-gcm +hostapd-common \\\n'
+          new = '+kmod-crypto-gcm \\\n'
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+          assert '+hostapd-common' not in p.read_text(), 'hostapd-common dependency still present'
+          PY
+          grep -n '^  DEPENDS+=' package/kernel/mac80211/Makefile | head -3
+
       - name: Configure
         working-directory: source
         env:
